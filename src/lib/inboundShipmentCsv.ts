@@ -211,6 +211,11 @@ export function parseDateCell(raw: string): string | null {
   return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
 }
 
+/** Plain digits, or digits grouped in threes by commas (1,000 / 12,500). */
+const WHOLE_NUMBER = /^(\d+|\d{1,3}(,\d{3})+)$/;
+/** WHOLE_NUMBER with optional decimals (12,500.00 / 0.5). */
+const MONEY = /^(\d+|\d{1,3}(,\d{3})+)(\.\d+)?$/;
+
 /** Excel shows long digit strings as 1.23457E+11 and SAVES them that way. */
 const looksScientific = (s: string) => /^\d+(\.\d+)?e\+?\d+$/i.test(s.trim());
 
@@ -486,9 +491,10 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
     }
 
     let qty = 0;
-    const qtyClean = qtyRaw.replace(/,/g, '');
-    if (!qtyClean) rowErrors.push('Quantity is blank.');
-    else if (!/^\d+$/.test(qtyClean) || Number(qtyClean) < 1) rowErrors.push(`Quantity "${qtyRaw}" must be a whole number of at least 1.`);
+    // Commas only as thousands grouping: "1,5" must not become 15.
+    const qtyClean = WHOLE_NUMBER.test(qtyRaw) ? qtyRaw.replace(/,/g, '') : '';
+    if (!qtyRaw) rowErrors.push('Quantity is blank.');
+    else if (!qtyClean || Number(qtyClean) < 1) rowErrors.push(`Quantity "${qtyRaw}" must be a whole number of at least 1 (commas only as thousands separators, like 1,000).`);
     else if (Number(qtyClean) > 1_000_000) rowErrors.push(`Quantity "${qtyRaw}" is over 1,000,000 — check the number.`);
     else qty = Number(qtyClean);
 
@@ -555,12 +561,14 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
       else s.errors.push(`${at('customs')}: Customs Status "${customs}" must be pending, cleared or held (or blank).`);
     }
 
-    const dv = (get('declaredValue')?.value ?? '').replace(/[$,\s]/g, '');
-    if (dv) {
+    const dvRaw = (get('declaredValue')?.value ?? '').replace(/^\$\s*/, '');
+    if (dvRaw) {
+      // Commas only as thousands grouping ("12,50" must not become 1250).
+      const dv = MONEY.test(dvRaw) ? dvRaw.replace(/,/g, '') : '';
       // Rounded to cents BEFORE the range check: 99999999.999 rounds to
       // 100000000, which NUMERIC(10,2) can't hold.
       const n = Math.round(Number(dv) * 100) / 100;
-      if (!/^\d+(\.\d+)?$/.test(dv) || !Number.isFinite(n)) s.errors.push(`${at('declaredValue')}: Declared Value "${get('declaredValue')!.value}" isn't a number.`);
+      if (!dv || !Number.isFinite(n)) s.errors.push(`${at('declaredValue')}: Declared Value "${get('declaredValue')!.value}" isn't a number (commas only as thousands separators, like 12,500.00).`);
       else if (n > 99_999_999.99) s.errors.push(`${at('declaredValue')}: Declared Value is too large (max 99,999,999.99).`);
       else s.declared_value = n;
     }
