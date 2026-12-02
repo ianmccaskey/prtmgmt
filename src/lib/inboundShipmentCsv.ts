@@ -76,7 +76,8 @@ export const IMPORT_COLUMNS: ColumnSpec[] = [
   // required last column means a valid row is always full width, and an
   // unquoted "1,000" there always shows up as one cell too many (refused).
   { key: 'quantity', header: 'Quantity', required: true, level: 'line',
-    help: 'Whole number of units shipped on this line.', aliases: ['qty', 'quantity shipped'] },
+    help: 'Whole number of units shipped on this line. Keep this as the LAST column.',
+    aliases: ['qty', 'quantity shipped'] },
 ];
 
 /** Hard limits — a file past these is refused before any matching runs. */
@@ -326,6 +327,26 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
   }
   if (plan.fileErrors.length) return finish();
 
+  // Quantity must be the LAST named column. It is required, so in every
+  // valid row the row's last value sits in the Quantity column; an
+  // unquoted comma anywhere in the row (1,000 in Quantity, 12,500.00 in
+  // Declared Value, "a, b" in Notes) shifts that value one cell further
+  // right — into a column after Quantity, which the row check below
+  // refuses. A named or unknown column after Quantity would give the
+  // shifted value somewhere to hide, so such a header is refused. (Rows
+  // may still be SHORTER than the header: Excel and LibreOffice drop
+  // trailing empty cells on longer files.)
+  const qIdx = idx.get('quantity')!;
+  const lastNamed = headerRec.cells.reduce((last, h, i) => (h.trim() ? i : last), -1);
+  if (qIdx !== lastNamed) {
+    const after = headerRec.cells.slice(qIdx + 1).map(h => h.trim()).filter(Boolean);
+    plan.fileErrors.push(
+      `Quantity must be the last column — move it after ${after.map(h => `"${h}"`).join(', ')}. ` +
+      '(With Quantity last, a number typed with a comma but no quotes, like 1,000, is caught instead of read as 1.)',
+    );
+    return finish();
+  }
+
   plan.dataRows = dataRecs.length;
   if (dataRecs.length === 0) { plan.fileErrors.push('The file has a header row but no shipment rows.'); return finish(); }
   if (dataRecs.length > MAX_IMPORT_ROWS) {
@@ -358,14 +379,13 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
 
   for (const rec of dataRecs) {
     const row = rec.line;
-    // More cells than the header means a comma split a value — e.g. an
-    // unquoted 1,000 in Quantity reads as "1" plus a stray "000", and every
-    // later column shifts. Spreadsheets write every row at the same width,
-    // so this never fires on a file Excel or Sheets saved.
-    if (rec.cells.length > headerRec.cells.length) {
+    // A value after the Quantity column means an unquoted comma split a
+    // cell somewhere in this row (see the Quantity-last rule above).
+    const stray = rec.cells.slice(qIdx + 1).find(c => c.trim() !== '');
+    if (stray !== undefined) {
       plan.fileErrors.push(
-        `Row ${row}: has ${rec.cells.length} cells but the header row has ${headerRec.cells.length} — ` +
-        'a value containing a comma (like 1,000) must be in double quotes.',
+        `Row ${row}: has a value ("${stray.trim()}") after the Quantity column, so a comma split one of its cells. ` +
+        'A value containing a comma (like 1,000 or 12,500.00) must be in double quotes.',
       );
       continue;
     }
