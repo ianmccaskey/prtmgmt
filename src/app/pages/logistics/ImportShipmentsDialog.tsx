@@ -11,7 +11,7 @@ import listInboundImportLookups from '@/actions/logistics/listInboundImportLooku
 import importInboundShipment from '@/actions/logistics/importInboundShipment';
 import {
   IMPORT_COLUMNS, MAX_IMPORT_BYTES, MODE_LABELS, GENERIC_TEMPLATE_EXAMPLE,
-  buildImportPlan, shipmentPayload, templateCsv,
+  buildImportPlan, referenceKey, shipmentPayload, templateCsv,
   type ImportLookups, type PlannedShipment, type TemplateExample,
 } from '@/lib/inboundShipmentCsv';
 
@@ -20,13 +20,19 @@ const MAX_ERRORS_SHOWN = 100;
 
 /** listInboundImportLookups row; text is '#'-guarded (read via dbText). */
 type LookupRow = { kind: string; id: number; parent_id: number | null; text: unknown; is_active: unknown };
-type Outcome = 'created' | 'duplicate' | 'invalid' | 'error';
+/**
+ * 'unconfirmed': the call failed or returned nothing, so the write may or
+ * may not have committed (a lost response looks the same as a failure).
+ * The dialog re-reads the references afterwards; one that now exists
+ * becomes 'exists_after_error' (shown with a link to check it).
+ */
+type Outcome = 'created' | 'duplicate' | 'invalid' | 'unconfirmed' | 'exists_after_error';
 type ImportResult = { reference: string; outcome: Outcome; shipmentId?: number; lines?: number; message?: string };
 
-const OUTCOME_TEXT: Record<Exclude<Outcome, 'created'>, string> = {
+const OUTCOME_TEXT: Record<'duplicate' | 'invalid' | 'unconfirmed', string> = {
   duplicate: 'Skipped — this reference already exists (imported earlier?).',
   invalid: "Not imported — the app's data changed since the preview (a factory, batch, warehouse or receive address no longer matches). Choose the file again to re-check.",
-  error: 'Not imported',
+  unconfirmed: "Not imported, as far as the app can tell. Importing the same file again is safe — anything that was created is skipped.",
 };
 
 /**
@@ -80,6 +86,8 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
   // opening reads fresh names — including which references already exist.
   const [lookupRows, lookupsLoading, lookupsErr] = useLoadAction(listInboundImportLookups, [], {});
   const [importOne] = useMutateAction(importInboundShipment);
+  // Same read, run on demand after an unconfirmed write (see runImport).
+  const [recheckLookups] = useMutateAction(listInboundImportLookups);
   const lookupsFailed = !!lookupsErr;
 
   const lookups: ImportLookups | null = useMemo(() => {
@@ -176,17 +184,37 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
         } else if (outcome === 'duplicate' || outcome === 'invalid') {
           out.push({ reference: s.reference_number, outcome });
         } else {
-          out.push({ reference: s.reference_number, outcome: 'error', message: 'The database returned no result.' });
+          out.push({ reference: s.reference_number, outcome: 'unconfirmed', message: 'The database returned no result.' });
         }
       } catch (e) {
-        out.push({ reference: s.reference_number, outcome: 'error', message: e instanceof Error ? e.message : String(e) });
+        out.push({ reference: s.reference_number, outcome: 'unconfirmed', message: e instanceof Error ? e.message : String(e) });
       }
       setProgress({ done: i + 1, total: ready.length });
+    }
+    // A failed call may still have committed (the response can be lost
+    // after the write). Re-read the references and surface any that now
+    // exist, so nobody leaves believing a saved shipment wasn't made.
+    const unconfirmed = out.filter(r => r.outcome === 'unconfirmed');
+    if (unconfirmed.length) {
+      try {
+        const now = asRows<LookupRow>(await recheckLookups({}))
+          .filter(r => r.kind === 'reference')
+          .map(r => [referenceKey(dbText(r.text)), Number(r.id)] as const);
+        const idByRef = new Map(now);
+        for (const r of unconfirmed) {
+          const id = idByRef.get(referenceKey(r.reference));
+          if (id != null) { r.outcome = 'exists_after_error'; r.shipmentId = id; }
+        }
+      } catch {
+        // Re-check failed too: results keep saying "as far as the app can
+        // tell", and re-importing the file stays safe.
+      }
     }
     importLock.current = false;
     setImporting(false);
     setResults(out);
-    if (out.some(r => r.outcome === 'created')) onImported();
+    // Refresh after ANY write attempt, not only confirmed ones.
+    if (ready.length > 0) onImported();
   };
 
   const close = () => { if (!importing) onClose(); };
@@ -206,7 +234,8 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
     : [];
 
   const created = results?.filter(r => r.outcome === 'created') ?? [];
-  const notCreated = results?.filter(r => r.outcome !== 'created') ?? [];
+  const existsAfterError = results?.filter(r => r.outcome === 'exists_after_error') ?? [];
+  const notCreated = results?.filter(r => r.outcome === 'duplicate' || r.outcome === 'invalid' || r.outcome === 'unconfirmed') ?? [];
 
   return (
     <Dialog open={open} onOpenChange={v => !v && close()}>
@@ -244,6 +273,28 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
                 </ul>
               </div>
             )}
+            {existsAfterError.length > 0 && (
+              <div className="rounded-md border border-amber-200 bg-amber-50 p-3">
+                <p className="flex items-center gap-2 text-sm font-medium text-amber-800">
+                  <AlertTriangle className="h-4 w-4" />
+                  {existsAfterError.length} saved, but the app lost the reply — open to check {existsAfterError.length > 1 ? 'their' : 'its'} lines
+                </p>
+                <ul className="mt-2 space-y-1 text-sm">
+                  {existsAfterError.map(r => (
+                    <li key={r.reference}>
+                      <button
+                        type="button"
+                        className="font-mono text-blue-600 underline"
+                        onClick={() => navigate(`/logistics/${r.shipmentId}`)}
+                      >
+                        {r.reference}
+                      </button>
+                      <span className="text-amber-900"> — the import reported “{r.message}”, but this reference now exists.</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {notCreated.length > 0 && (
               <div className="rounded-md border border-amber-200 bg-amber-50 p-3">
                 <p className="flex items-center gap-2 text-sm font-medium text-amber-800">
@@ -255,7 +306,9 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
                     <li key={r.reference}>
                       <span className="font-mono">{r.reference}</span>
                       {' — '}
-                      {r.outcome === 'error' ? `${OUTCOME_TEXT.error}: ${r.message}` : OUTCOME_TEXT[r.outcome as 'duplicate' | 'invalid']}
+                      {r.outcome === 'unconfirmed'
+                        ? `${r.message} ${OUTCOME_TEXT.unconfirmed}`
+                        : OUTCOME_TEXT[r.outcome as 'duplicate' | 'invalid']}
                     </li>
                   ))}
                 </ul>
