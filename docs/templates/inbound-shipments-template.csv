@@ -1,4 +1,4 @@
-Reference Number,Factory,Mode,Freight Forwarder,Tracking Number,Departure Date,Estimated Arrival,Customs Status,HTS Code,Declared Value (USD),Notes,SKU,Batch Number,Destination Warehouse,Receive Address,Quantity,Line Expected Arrival
-EXAMPLE-001,Your Factory Name,air,Example Freight Co,1Z999AA10123456784,2026-12-01,2026-12-10,pending,2937.19,12500.00,Replace these example rows with your shipments,SKU-A,BATCH-A-001,Your Warehouse Name,,200,
-EXAMPLE-001,,,,,,,,,,,SKU-B,BATCH-B-001,Your Warehouse Name,,150,2026-12-12
-EXAMPLE-002,Your Factory Name,ocean,,,2026-12-05,2027-01-20,,,,,SKU-A,BATCH-A-001,Another Warehouse Name,,500,
+Reference Number,Factory,Mode,Freight Forwarder,Tracking Number,Departure Date,Estimated Arrival,Customs Status,HTS Code,Declared Value (USD),Notes,SKU,Batch Number,Destination Warehouse,Receive Address,Line Expected Arrival,Quantity
+EXAMPLE-001,Your Factory Name,air,Example Freight Co,1Z999AA10123456784,2026-12-01,2026-12-10,pending,2937.19,12500.00,Replace these example rows with your shipments,SKU-A,BATCH-A-001,Your Warehouse Name,,,200
+EXAMPLE-001,,,,,,,,,,,SKU-B,BATCH-B-001,Your Warehouse Name,,2026-12-12,150
+EXAMPLE-002,Your Factory Name,ocean,,,2026-12-05,2027-01-20,,,,,SKU-A,BATCH-A-001,Another Warehouse Name,,,500

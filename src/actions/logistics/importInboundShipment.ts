@@ -12,8 +12,8 @@ import { action } from '@uibakery/data';
  * null, never '' (a '' date would fail the cast).
  *
  * The statement re-checks what the client resolved instead of trusting it:
- * the reference is new (ignoring case and runs of whitespace, the same rule
- * as the preview's nameKey), the factory exists, the mode is valid, and
+ * the reference is new (by referenceKey's exact rule: listed whitespace
+ * collapsed, A–Z folded), the factory exists, the mode is valid, and
  * EVERY line's batch belongs to its product (no FK says so), its warehouse
  * is active and its receive address is active and belongs to that
  * warehouse. If any check fails, nothing is written.
@@ -37,7 +37,11 @@ function importInboundShipment() {
       ),
       hdr_in AS (
         SELECT
-          NULLIF(btrim(regexp_replace(j->>'reference_number', '[[:space:]]+', ' ', 'g')), '') AS reference_number,
+          -- Same rule as referenceText() in lib/inboundShipmentCsv.ts:
+          -- tab/LF/VT/FF/CR/no-break space become a space, runs collapse, ends trim.
+          NULLIF(btrim(regexp_replace(
+            translate(j->>'reference_number', chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(160), '      '),
+            ' +', ' ', 'g')), '') AS reference_number,
           (j->>'factory_id')::bigint AS factory_id,
           NULLIF(btrim(j->>'freight_forwarder'), '') AS freight_forwarder,
           j->>'mode' AS mode,
@@ -66,7 +70,14 @@ function importInboundShipment() {
         SELECT
           EXISTS (
             SELECT 1 FROM shipments_inbound s, hdr_in h
-            WHERE lower(btrim(regexp_replace(s.reference_number, '[[:space:]]+', ' ', 'g'))) = lower(h.reference_number)
+            -- referenceKey(): referenceText() + fold A-Z only (locale-proof,
+            -- unlike lower()).
+            WHERE translate(
+                    btrim(regexp_replace(
+                      translate(s.reference_number, chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(160), '      '),
+                      ' +', ' ', 'g')),
+                    'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
+                = translate(h.reference_number, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
           ) AS duplicate,
           (SELECT h.reference_number IS NOT NULL
                   AND h.mode IN ('air', 'ocean', 'express_courier')

@@ -68,11 +68,15 @@ export const IMPORT_COLUMNS: ColumnSpec[] = [
   { key: 'receiveAddress', header: 'Receive Address', required: false, level: 'line',
     help: "That warehouse's receive-address label. Blank = its main address.",
     aliases: ['receive address label'] },
-  { key: 'quantity', header: 'Quantity', required: true, level: 'line',
-    help: 'Whole number of units shipped on this line.', aliases: ['qty', 'quantity shipped'] },
   { key: 'lineArrival', header: 'Line Expected Arrival', required: false, level: 'line',
     help: "Optional per-line override of the shipment's arrival date.",
     aliases: ['line arrival', 'expected arrival date'] },
+  // Quantity stays LAST. Excel and LibreOffice drop trailing EMPTY cells on
+  // longer files, so rows may legitimately be shorter than the header; a
+  // required last column means a valid row is always full width, and an
+  // unquoted "1,000" there always shows up as one cell too many (refused).
+  { key: 'quantity', header: 'Quantity', required: true, level: 'line',
+    help: 'Whole number of units shipped on this line.', aliases: ['qty', 'quantity shipped'] },
 ];
 
 /** Hard limits — a file past these is refused before any matching runs. */
@@ -153,6 +157,18 @@ export function csvCell(v: string | number | null | undefined): string {
 const headerKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 /** Name-matching form: trimmed, single-spaced, lowercase. */
 export const nameKey = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase();
+
+/**
+ * Reference numbers are also compared by importInboundShipment's SQL, so
+ * their rule is spelled out exactly instead of leaning on \s / [[:space:]]
+ * and toLowerCase / lower(), which differ by engine and database locale:
+ * tab, LF, VT, FF, CR and no-break space count as spaces, runs collapse
+ * to one, ends are trimmed, and only A–Z fold to lowercase. The SQL
+ * mirrors this with translate() — keep the two in step.
+ */
+const REF_SPACE = /[ \t\n\v\f\r\xa0]+/g;
+export const referenceText = (s: string) => s.replace(REF_SPACE, ' ').replace(/^ +| +$/g, '');
+export const referenceKey = (s: string) => referenceText(s).replace(/[A-Z]/g, c => c.toLowerCase());
 
 const COLUMN_BY_HEADER: Map<string, ColumnKey> = (() => {
   const m = new Map<string, ColumnKey>();
@@ -329,7 +345,7 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
   const skuById = new Map(lk.products.map(p => [Number(p.id), String(p.sku)]));
   const warehouseMatches = groupBy(lk.warehouses, w => nameKey(String(w.name ?? '')));
   const activeWarehouseNames = lk.warehouses.filter(w => w.is_active).map(w => w.name);
-  const existing = new Set(lk.existingReferences.map(nameKey));
+  const existing = new Set(lk.existingReferences.map(referenceKey));
 
   const cellOf = (rec: CsvRecord, key: ColumnKey) => {
     const i = idx.get(key);
@@ -358,11 +374,11 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
       plan.fileErrors.push(`Row ${row}: Reference Number is blank — every row needs one (it groups rows into shipments).`);
       continue;
     }
-    const refKey = nameKey(reference);
+    const refKey = referenceKey(reference);
     let s = byRef.get(refKey);
     if (!s) {
       s = {
-        reference_number: reference.replace(/\s+/g, ' '), rows: [], factory_id: null, factory_name: '',
+        reference_number: referenceText(reference), rows: [], factory_id: null, factory_name: '',
         mode: '', freight_forwarder: null, tracking_number: null, departure_date: null, arrival_date: null,
         customs_status: null, hts_code: null, declared_value: null, notes: null, lines: [],
         exists: existing.has(refKey), errors: [],
@@ -588,15 +604,20 @@ export const GENERIC_TEMPLATE_EXAMPLE: TemplateExample = {
  * unedited template can't create anything.
  */
 export function templateCsv(ex: TemplateExample = GENERIC_TEMPLATE_EXAMPLE): string {
-  const blankShipment = SHIPMENT_FIELDS.map(() => '');
-  const rows: string[][] = [
+  // Keyed by column so the cells always follow IMPORT_COLUMNS' order.
+  const examples: Partial<Record<ColumnKey, string>>[] = [
+    { reference: 'EXAMPLE-001', factory: ex.factory, mode: 'air', freightForwarder: 'Example Freight Co',
+      tracking: '1Z999AA10123456784', departure: '2026-12-01', arrival: '2026-12-10', customs: 'pending',
+      hts: '2937.19', declaredValue: '12500.00', notes: 'Replace these example rows with your shipments',
+      sku: ex.sku1, batch: ex.batch1, warehouse: ex.warehouse1, quantity: '200' },
+    { reference: 'EXAMPLE-001', sku: ex.sku2, batch: ex.batch2, warehouse: ex.warehouse1,
+      receiveAddress: ex.receiveAddress, lineArrival: '2026-12-12', quantity: '150' },
+    { reference: 'EXAMPLE-002', factory: ex.factory, mode: 'ocean', departure: '2026-12-05', arrival: '2027-01-20',
+      sku: ex.sku1, batch: ex.batch1, warehouse: ex.warehouse2, quantity: '500' },
+  ];
+  const rows = [
     IMPORT_COLUMNS.map(c => c.header),
-    ['EXAMPLE-001', ex.factory, 'air', 'Example Freight Co', '1Z999AA10123456784', '2026-12-01', '2026-12-10',
-      'pending', '2937.19', '12500.00', 'Replace these example rows with your shipments',
-      ex.sku1, ex.batch1, ex.warehouse1, '', '200', ''],
-    ['EXAMPLE-001', ...blankShipment, ex.sku2, ex.batch2, ex.warehouse1, ex.receiveAddress, '150', '2026-12-12'],
-    ['EXAMPLE-002', ex.factory, 'ocean', '', '', '2026-12-05', '2027-01-20', '', '', '', '',
-      ex.sku1, ex.batch1, ex.warehouse2, '', '500', ''],
+    ...examples.map(e => IMPORT_COLUMNS.map(c => e[c.key] ?? '')),
   ];
   return rows.map(r => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
 }
