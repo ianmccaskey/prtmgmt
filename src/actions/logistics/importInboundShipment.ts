@@ -12,17 +12,21 @@ import { action } from '@uibakery/data';
  * null, never '' (a '' date would fail the cast).
  *
  * The statement re-checks what the client resolved instead of trusting it:
- * the reference is new (case/space-insensitive), the factory exists, the
- * mode is valid, and EVERY line's batch belongs to its product (no FK says
- * so), its warehouse exists and its receive address belongs to that
+ * the reference is new (ignoring case and runs of whitespace, the same rule
+ * as the preview's nameKey), the factory exists, the mode is valid, and
+ * EVERY line's batch belongs to its product (no FK says so), its warehouse
+ * is active and its receive address is active and belongs to that
  * warehouse. If any check fails, nothing is written.
  *
  * Always returns one row: shipment_id (null unless created), lines_created
  * and outcome — 'created', 'duplicate' (reference already exists; the file
  * was probably imported before) or 'invalid' (a re-check failed; the app's
- * data changed since the preview). Known residual (accepted): two imports
- * of the same new reference at the same instant can both pass the
- * duplicate check; the dialog imports one shipment at a time.
+ * data changed since the preview). Known residual (accepted for now): two
+ * people importing the same new reference at the same instant can both
+ * pass the duplicate check — the dialog serializes its own calls, but only
+ * a unique index on the normalized reference closes it across sessions,
+ * and live data already holds one duplicate pair (PRT-SC-RT10-0726-1) that
+ * would have to be resolved first.
  */
 function importInboundShipment() {
   return action('importInboundShipment', 'SQL', {
@@ -33,7 +37,7 @@ function importInboundShipment() {
       ),
       hdr_in AS (
         SELECT
-          NULLIF(btrim(j->>'reference_number'), '') AS reference_number,
+          NULLIF(btrim(regexp_replace(j->>'reference_number', '[[:space:]]+', ' ', 'g')), '') AS reference_number,
           (j->>'factory_id')::bigint AS factory_id,
           NULLIF(btrim(j->>'freight_forwarder'), '') AS freight_forwarder,
           j->>'mode' AS mode,
@@ -62,7 +66,7 @@ function importInboundShipment() {
         SELECT
           EXISTS (
             SELECT 1 FROM shipments_inbound s, hdr_in h
-            WHERE lower(btrim(s.reference_number)) = lower(h.reference_number)
+            WHERE lower(btrim(regexp_replace(s.reference_number, '[[:space:]]+', ' ', 'g'))) = lower(h.reference_number)
           ) AS duplicate,
           (SELECT h.reference_number IS NOT NULL
                   AND h.mode IN ('air', 'ocean', 'express_courier')
@@ -73,12 +77,13 @@ function importInboundShipment() {
           (SELECT COUNT(*)
            FROM lines_in l
            JOIN product_batches b ON b.id = l.batch_id AND b.product_id = l.product_id
-           JOIN warehouses w ON w.id = l.destination_warehouse_id
+           JOIN warehouses w ON w.id = l.destination_warehouse_id AND w.is_active
            WHERE l.quantity_shipped > 0
              AND (l.receive_address_id IS NULL OR EXISTS (
                SELECT 1 FROM warehouse_receive_addresses ra
                WHERE ra.id = l.receive_address_id
                  AND ra.warehouse_id = l.destination_warehouse_id
+                 AND ra.is_active
              ))
           ) AS lines_ok
       ),

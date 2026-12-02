@@ -7,12 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Di
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { AlertTriangle, CheckCircle2, Download, FileSpreadsheet, Loader2, Upload, XCircle } from 'lucide-react';
-import listFactories from '@/actions/logistics/listFactories';
-import listProducts from '@/actions/products/listProducts';
-import listBatches from '@/actions/batches/listBatches';
-import listWarehouses from '@/actions/warehouse/listWarehouses';
-import listReceiveAddresses from '@/actions/warehouse/listReceiveAddresses';
-import listInboundReferences from '@/actions/logistics/listInboundReferences';
+import listInboundImportLookups from '@/actions/logistics/listInboundImportLookups';
 import importInboundShipment from '@/actions/logistics/importInboundShipment';
 import {
   IMPORT_COLUMNS, MAX_IMPORT_BYTES, MODE_LABELS, GENERIC_TEMPLATE_EXAMPLE,
@@ -23,6 +18,8 @@ import {
 const TEMPLATE_FILENAME = 'inbound-shipments-template.csv';
 const MAX_ERRORS_SHOWN = 100;
 
+/** listInboundImportLookups row; text is '#'-guarded (read via dbText). */
+type LookupRow = { kind: string; id: number; parent_id: number | null; text: unknown; is_active: unknown };
 type Outcome = 'created' | 'duplicate' | 'invalid' | 'error';
 type ImportResult = { reference: string; outcome: Outcome; shipmentId?: number; lines?: number; message?: string };
 
@@ -66,6 +63,7 @@ interface Props {
 export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
   const navigate = useNavigate();
   const fileInput = useRef<HTMLInputElement>(null);
+  const importLock = useRef(false);
   const [fileName, setFileName] = useState('');
   const [fileText, setFileText] = useState<string | null>(null);
   const [fileError, setFileError] = useState('');
@@ -75,30 +73,28 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
   const [results, setResults] = useState<ImportResult[] | null>(null);
 
   // Mounted per opening (LogisticsPage renders this conditionally), so each
-  // opening reads fresh lists — including which references already exist.
-  const [factories, factoriesLoading, factoriesErr] = useLoadAction(listFactories, [], {});
-  const [products, productsLoading, productsErr] = useLoadAction(listProducts, [], {});
-  const [batches, batchesLoading, batchesErr] = useLoadAction(listBatches, [], {});
-  const [warehouses, warehousesLoading, warehousesErr] = useLoadAction(listWarehouses, [], {});
-  const [addresses, addressesLoading, addressesErr] = useLoadAction(listReceiveAddresses, [], {});
-  const [references, referencesLoading, referencesErr] = useLoadAction(listInboundReferences, [], {});
+  // opening reads fresh names — including which references already exist.
+  const [lookupRows, lookupsLoading, lookupsErr] = useLoadAction(listInboundImportLookups, [], {});
   const [importOne] = useMutateAction(importInboundShipment);
-
-  const lookupsLoading = factoriesLoading || productsLoading || batchesLoading
-    || warehousesLoading || addressesLoading || referencesLoading;
-  const lookupsFailed = !!(factoriesErr || productsErr || batchesErr || warehousesErr || addressesErr || referencesErr);
+  const lookupsFailed = !!lookupsErr;
 
   const lookups: ImportLookups | null = useMemo(() => {
     if (lookupsLoading || lookupsFailed) return null;
+    const all = asRows<LookupRow>(lookupRows);
+    const of = (kind: string) => all.filter(r => r.kind === kind);
+    const text = (r: LookupRow) => dbText(r.text);
+    const active = (r: LookupRow) => !!r.is_active && String(r.is_active) !== 'false';
     return {
-      factories: asRows<ImportLookups['factories'][number]>(factories),
-      products: asRows<ImportLookups['products'][number]>(products),
-      batches: asRows<ImportLookups['batches'][number]>(batches),
-      warehouses: asRows<ImportLookups['warehouses'][number]>(warehouses),
-      receiveAddresses: asRows<ImportLookups['receiveAddresses'][number]>(addresses),
-      existingReferences: asRows<{ reference_number: unknown }>(references).map(r => dbText(r.reference_number)),
+      factories: of('factory').map(r => ({ id: Number(r.id), name: text(r) })),
+      products: of('product').map(r => ({ id: Number(r.id), sku: text(r) })),
+      batches: of('batch').map(r => ({ id: Number(r.id), batch_number: text(r), product_id: Number(r.parent_id) })),
+      warehouses: of('warehouse').map(r => ({ id: Number(r.id), name: text(r), is_active: active(r) })),
+      receiveAddresses: of('address').map(r => ({
+        id: Number(r.id), warehouse_id: Number(r.parent_id), label: text(r), is_active: active(r),
+      })),
+      existingReferences: of('reference').map(text),
     };
-  }, [lookupsLoading, lookupsFailed, factories, products, batches, warehouses, addresses, references]);
+  }, [lookupsLoading, lookupsFailed, lookupRows]);
 
   const plan = useMemo(
     () => (fileText != null && lookups ? buildImportPlan(fileText, lookups) : null),
@@ -152,7 +148,11 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
   };
 
   const runImport = async () => {
-    if (!canImport) return;
+    // A ref, not just the importing state: two clicks inside one frame both
+    // see importing=false, and two runs racing on the same new reference
+    // could both pass the statement's duplicate check.
+    if (!canImport || importLock.current) return;
+    importLock.current = true;
     setImporting(true);
     setProgress({ done: 0, total: ready.length });
     const out: ImportResult[] = skipped.map(s => ({ reference: s.reference_number, outcome: 'duplicate' }));
@@ -176,6 +176,7 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
       }
       setProgress({ done: i + 1, total: ready.length });
     }
+    importLock.current = false;
     setImporting(false);
     setResults(out);
     if (out.some(r => r.outcome === 'created')) onImported();
@@ -301,7 +302,7 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
             {/* ── Preview ── */}
             {fileText != null && !fileError && (
               lookupsFailed ? (
-                <p className="text-sm text-red-600">Couldn't load factories, products, batches or warehouses to check the file against. Close this and try again.</p>
+                <p className="text-sm text-red-600">Couldn't load the factories, SKUs, batches and warehouses to check the file against. Close this and try again.</p>
               ) : !plan ? (
                 <p className="flex items-center gap-2 text-sm text-gray-500"><Loader2 className="h-4 w-4 animate-spin" /> Checking the file…</p>
               ) : (

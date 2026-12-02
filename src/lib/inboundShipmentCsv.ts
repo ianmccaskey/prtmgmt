@@ -94,6 +94,7 @@ export function parseCsv(input: string): { records: CsvRecord[]; error?: string 
   let cells: string[] = [];
   let cell = '';
   let inQuotes = false;
+  let afterQuote = false; // just closed a quoted cell: only , or a line break may follow
   let line = 1;
   let recordLine = 1;
   let quoteStartLine = 1;
@@ -109,12 +110,19 @@ export function parseCsv(input: string): { records: CsvRecord[]; error?: string 
     if (inQuotes) {
       if (ch === '"') {
         if (text[i + 1] === '"') { cell += '"'; i += 2; continue; }
-        inQuotes = false; i++; continue;
+        inQuotes = false; afterQuote = true; i++; continue;
       }
       if (ch === '\r' && text[i + 1] === '\n') { i++; continue; } // keep line breaks as \n
       if (ch === '\n') line++;
       cell += ch; i++; continue;
     }
+    if (afterQuote && ch !== ',' && ch !== '\r' && ch !== '\n') {
+      return {
+        records,
+        error: `Line ${line}: there is text after a closing quote. A quote inside a quoted cell must be doubled ("").`,
+      };
+    }
+    afterQuote = false;
     if (ch === '"' && cell === '') { inQuotes = true; quoteStartLine = line; i++; continue; }
     if (ch === ',') { endCell(); i++; continue; }
     if (ch === '\r' || ch === '\n') {
@@ -193,7 +201,7 @@ const looksScientific = (s: string) => /^\d+(\.\d+)?e\+?\d+$/i.test(s.trim());
 
 export type ImportLookups = {
   factories: { id: number; name: string }[];
-  products: { id: number; sku: string; name: string }[];
+  products: { id: number; sku: string }[];
   batches: { id: number; batch_number: string; product_id: number }[];
   warehouses: { id: number; name: string; is_active: boolean }[];
   receiveAddresses: { id: number; warehouse_id: number; label: string; is_active: boolean }[];
@@ -309,15 +317,17 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
     return finish();
   }
 
-  // Lookup maps (name-keyed).
-  const factoryBy = new Map(lk.factories.map(f => [nameKey(f.name), f]));
-  const skuMatches = new Map<string, ImportLookups['products']>();
-  for (const p of lk.products) {
-    const k = nameKey(String(p.sku ?? ''));
-    skuMatches.set(k, [...(skuMatches.get(k) ?? []), p]);
-  }
-  const skuById = new Map(lk.products.map(p => [p.id, String(p.sku)]));
-  const warehouseBy = new Map(lk.warehouses.map(w => [nameKey(w.name), w]));
+  // Lookup maps (name-keyed, every match kept so a shared name is caught
+  // as ambiguous instead of silently resolving to one of them).
+  const groupBy = <T,>(items: T[], key: (t: T) => string) => {
+    const m = new Map<string, T[]>();
+    for (const it of items) { const k = key(it); m.set(k, [...(m.get(k) ?? []), it]); }
+    return m;
+  };
+  const factoryMatches = groupBy(lk.factories, f => nameKey(String(f.name ?? '')));
+  const skuMatches = groupBy(lk.products, p => nameKey(String(p.sku ?? '')));
+  const skuById = new Map(lk.products.map(p => [Number(p.id), String(p.sku)]));
+  const warehouseMatches = groupBy(lk.warehouses, w => nameKey(String(w.name ?? '')));
   const activeWarehouseNames = lk.warehouses.filter(w => w.is_active).map(w => w.name);
   const existing = new Set(lk.existingReferences.map(nameKey));
 
@@ -332,6 +342,17 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
 
   for (const rec of dataRecs) {
     const row = rec.line;
+    // More cells than the header means a comma split a value — e.g. an
+    // unquoted 1,000 in Quantity reads as "1" plus a stray "000", and every
+    // later column shifts. Spreadsheets write every row at the same width,
+    // so this never fires on a file Excel or Sheets saved.
+    if (rec.cells.length > headerRec.cells.length) {
+      plan.fileErrors.push(
+        `Row ${row}: has ${rec.cells.length} cells but the header row has ${headerRec.cells.length} — ` +
+        'a value containing a comma (like 1,000) must be in double quotes.',
+      );
+      continue;
+    }
     const reference = cellOf(rec, 'reference');
     if (!reference) {
       plan.fileErrors.push(`Row ${row}: Reference Number is blank — every row needs one (it groups rows into shipments).`);
@@ -404,9 +425,12 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
     let warehouse: ImportLookups['warehouses'][number] | undefined;
     if (!whName) rowErrors.push('Destination Warehouse is blank.');
     else {
-      warehouse = warehouseBy.get(nameKey(whName));
-      if (!warehouse) rowErrors.push(`Warehouse "${whName}" isn't in the app. Warehouses: ${listNames(activeWarehouseNames) || 'none'}.`);
-      else if (!warehouse.is_active) { rowErrors.push(`Warehouse "${warehouse.name}" is inactive.`); warehouse = undefined; }
+      const hits = warehouseMatches.get(nameKey(whName)) ?? [];
+      const active = hits.filter(w => w.is_active);
+      if (hits.length === 0) rowErrors.push(`Warehouse "${whName}" isn't in the app. Warehouses: ${listNames(activeWarehouseNames) || 'none'}.`);
+      else if (active.length > 1) rowErrors.push(`Warehouse "${whName}" matches ${active.length} active warehouses — rename one first.`);
+      else if (active.length === 0) rowErrors.push(`Warehouse "${hits[0].name}" is inactive.`);
+      else warehouse = active[0];
     }
 
     let addressId: number | null = null;
@@ -456,8 +480,9 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
     const factory = get('factory');
     if (!factory) s.errors.push(`Row ${s.rows[0]}: Factory is blank for shipment ${s.reference_number}.`);
     else {
-      const f = factoryBy.get(nameKey(factory.value));
-      if (f) { s.factory_id = Number(f.id); s.factory_name = f.name; }
+      const hits = factoryMatches.get(nameKey(factory.value)) ?? [];
+      if (hits.length === 1) { s.factory_id = Number(hits[0].id); s.factory_name = hits[0].name; }
+      else if (hits.length > 1) s.errors.push(`${at('factory')}: Factory "${factory.value}" matches ${hits.length} factories — rename one first.`);
       else s.errors.push(`${at('factory')}: Factory "${factory.value}" isn't in the app. Factories: ${listNames(lk.factories.map(x => x.name)) || 'none'}.`);
     }
 
@@ -496,10 +521,12 @@ export function buildImportPlan(text: string, lk: ImportLookups): ImportPlan {
 
     const dv = (get('declaredValue')?.value ?? '').replace(/[$,\s]/g, '');
     if (dv) {
-      const n = Number(dv);
+      // Rounded to cents BEFORE the range check: 99999999.999 rounds to
+      // 100000000, which NUMERIC(10,2) can't hold.
+      const n = Math.round(Number(dv) * 100) / 100;
       if (!/^\d+(\.\d+)?$/.test(dv) || !Number.isFinite(n)) s.errors.push(`${at('declaredValue')}: Declared Value "${get('declaredValue')!.value}" isn't a number.`);
-      else if (n >= 100_000_000) s.errors.push(`${at('declaredValue')}: Declared Value is too large (max 99,999,999.99).`);
-      else s.declared_value = Math.round(n * 100) / 100;
+      else if (n > 99_999_999.99) s.errors.push(`${at('declaredValue')}: Declared Value is too large (max 99,999,999.99).`);
+      else s.declared_value = n;
     }
 
     s.freight_forwarder = get('freightForwarder')?.value || null;
