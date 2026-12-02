@@ -64,6 +64,10 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
   const navigate = useNavigate();
   const fileInput = useRef<HTMLInputElement>(null);
   const importLock = useRef(false);
+  // Bumped on every file pick and reset: a read only lands if no newer
+  // pick or reset happened while it was in flight (an older, slower read
+  // must never put file A's rows under file B's name).
+  const readToken = useRef(0);
   const [fileName, setFileName] = useState('');
   const [fileText, setFileText] = useState<string | null>(null);
   const [fileError, setFileError] = useState('');
@@ -129,21 +133,24 @@ export function ImportShipmentsDialog({ open, onClose, onImported }: Props) {
   };
 
   const resetFile = () => {
+    readToken.current++;
     setFileName(''); setFileText(null); setFileError(''); setResults(null);
     if (fileInput.current) fileInput.current.value = '';
   };
 
   const takeFile = async (file: File | undefined) => {
     if (!file) return;
+    const token = ++readToken.current;
     setResults(null); setFileError(''); setFileText(null); setFileName(file.name);
     if (file.size > MAX_IMPORT_BYTES) {
       setFileError(`This file is ${(file.size / 1024 / 1024).toFixed(1)} MB; the limit is ${MAX_IMPORT_BYTES / 1024 / 1024} MB. Split it into smaller files.`);
       return;
     }
     try {
-      setFileText(await readCsvFile(file));
+      const text = await readCsvFile(file);
+      if (token === readToken.current) setFileText(text);
     } catch (e) {
-      setFileError(e instanceof Error ? e.message : "Couldn't read this file.");
+      if (token === readToken.current) setFileError(e instanceof Error ? e.message : "Couldn't read this file.");
     }
   };
 
