@@ -9,12 +9,13 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
-import { Plane, Ship, Package, PackageCheck, AlertTriangle, CheckCircle2, Clock, Plus, Search } from 'lucide-react';
+import { Plane, Ship, Package, PackageCheck, AlertTriangle, CheckCircle2, Clock, Plus, Search, Upload } from 'lucide-react';
 import listInboundShipments from '@/actions/logistics/listInboundShipments';
 import getShipmentStats from '@/actions/logistics/getShipmentStats';
 import { usePagination, PaginationFooter } from '@/components/Paginated';
 import listFactories from '@/actions/logistics/listFactories';
 import { NewShipmentDialog, ShipmentPrefillItem } from './NewShipmentDialog';
+import { ImportShipmentsDialog } from './ImportShipmentsDialog';
 import { carrierTrackingUrl } from '@/lib/shippo';
 
 type Shipment = {
@@ -86,6 +87,7 @@ export function LogisticsPage() {
   const [cardScope, setCardScope] = useState<'' | 'delivered_month' | 'disc_month'>('');
   const [searchVal, setSearchVal] = useState('');
   const [showNewDialog, setShowNewDialog] = useState(!!prefillItems?.length);
+  const [showImportDialog, setShowImportDialog] = useState(false);
 
   useEffect(() => {
     if ((location.state as { prefillItems?: unknown } | null)?.prefillItems) {
@@ -94,10 +96,10 @@ export function LogisticsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const [shipments, shipmentsLoading] = useLoadAction(listInboundShipments, [], {
+  const [shipments, shipmentsLoading, , reloadShipments] = useLoadAction(listInboundShipments, [], {
     search, status: statusFilter, factory_id: factoryFilter, mode: modeFilter,
   });
-  const [stats] = useLoadAction(getShipmentStats, [], {});
+  const [stats, , , reloadStats] = useLoadAction(getShipmentStats, [], {});
   const [factories] = useLoadAction(listFactories, [], {});
 
   const statsRow = (stats as Stats[])?.[0] || {} as Stats;
@@ -157,9 +159,14 @@ export function LogisticsPage() {
           <h1 className="text-2xl font-bold text-gray-900">Logistics</h1>
           <p className="text-sm text-gray-500 mt-1">Inbound shipments from factories</p>
         </div>
-        <Button onClick={() => setShowNewDialog(true)} className="flex items-center gap-2">
-          <Plus className="h-4 w-4" /> New Inbound Shipment
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" onClick={() => setShowImportDialog(true)} className="flex items-center gap-2">
+            <Upload className="h-4 w-4" /> Import CSV
+          </Button>
+          <Button onClick={() => setShowNewDialog(true)} className="flex items-center gap-2">
+            <Plus className="h-4 w-4" /> New Inbound Shipment
+          </Button>
+        </div>
       </div>
 
       {/* Stat cards double as one-click filters (same contract as the dashboard cards). */}
@@ -355,6 +362,14 @@ export function LogisticsPage() {
           onClose={() => setShowNewDialog(false)}
           onCreated={(id) => navigate(`/logistics/${id}`)}
           prefillItems={prefillItems}
+        />
+      )}
+
+      {showImportDialog && (
+        <ImportShipmentsDialog
+          open={showImportDialog}
+          onClose={() => setShowImportDialog(false)}
+          onImported={() => { reloadShipments(); reloadStats(); }}
         />
       )}
     </div>
